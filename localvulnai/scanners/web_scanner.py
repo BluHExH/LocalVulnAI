@@ -1,31 +1,63 @@
-from typing import List
+from typing import Dict, List, Optional
 import httpx
+
 from localvulnai.scanners.base import BaseScanner
 from localvulnai.models.finding import Finding, Severity
 
 
 class WebScanner(BaseScanner):
-    def __init__(self, url: str):
+    def __init__(
+        self,
+        url: str,
+        deep: bool = False,
+        headers: Optional[Dict[str, str]] = None,
+    ):
         self.url = url.rstrip("/")
+        self.deep = deep
+        self.request_headers = headers or {}
+
+    def _fetch_headers(self) -> Dict[str, str]:
+        """Fetch response headers, optionally using a browser for JS-heavy sites."""
+        if self.deep:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(headless=True)
+                try:
+                    context = browser.new_context(extra_http_headers=self.request_headers)
+                    page = context.new_page()
+                    response = page.goto(
+                        self.url,
+                        wait_until="domcontentloaded",
+                        timeout=15000,
+                    )
+                    if response is None:
+                        raise RuntimeError("The browser did not receive a main-document response")
+                    return dict(response.headers)
+                finally:
+                    browser.close()
+
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            response = client.get(self.url, headers=self.request_headers)
+            return dict(response.headers)
 
     def scan(self) -> List[Finding]:
         findings: List[Finding] = []
 
         try:
-            with httpx.Client(timeout=15.0, follow_redirects=True) as client:
-                response = client.get(self.url)
-        except Exception as e:
+            response_headers = self._fetch_headers()
+        except Exception as exc:
             findings.append(
                 Finding(
                     title="Could not reach target",
                     severity=Severity.INFO,
-                    description=f"Failed to connect: {e}",
+                    description=f"Failed to connect: {exc}",
                     location=self.url,
                 )
             )
             return findings
 
-        headers = {k.lower(): v for k, v in response.headers.items()}
+        headers = {key.lower(): value for key, value in response_headers.items()}
 
         if "content-security-policy" not in headers:
             findings.append(
@@ -123,11 +155,9 @@ class WebScanner(BaseScanner):
                 )
             )
 
-        raw_cookie = response.headers.get("set-cookie")
-        set_cookie = [raw_cookie] if raw_cookie else []
-
-        for cookie in set_cookie:
-            cookie_l = cookie.lower()
+        raw_cookie = headers.get("set-cookie")
+        if raw_cookie:
+            cookie_l = raw_cookie.lower()
             if "secure" not in cookie_l and self.url.startswith("https"):
                 findings.append(
                     Finding(
@@ -136,7 +166,7 @@ class WebScanner(BaseScanner):
                         description="A Set-Cookie header is missing the Secure flag on HTTPS.",
                         location=self.url,
                         recommendation="Add the Secure flag to cookies.",
-                        evidence=cookie[:120],
+                        evidence=raw_cookie[:120],
                         cwe="CWE-614",
                     )
                 )
@@ -148,7 +178,7 @@ class WebScanner(BaseScanner):
                         description="A Set-Cookie header is missing the HttpOnly flag.",
                         location=self.url,
                         recommendation="Add the HttpOnly flag to cookies that do not need JS access.",
-                        evidence=cookie[:120],
+                        evidence=raw_cookie[:120],
                         cwe="CWE-1004",
                     )
                 )
